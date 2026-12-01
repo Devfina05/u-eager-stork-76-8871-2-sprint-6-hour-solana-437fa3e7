@@ -41,6 +41,8 @@ const MAX_ENTRY_DEN = 10n;
 // A coin must show at least one buy and this much real SOL reserve first.
 const MIN_BUYS = 1;
 const MIN_REAL_QUOTE_LAMPORTS = 50_000_000n; // 0.05 SOL
+// Every order pays the base fee plus the priority fee (105,000 lamports).
+const TX_FEE_LAMPORTS = 105_000n;
 // Exits, as gains over the average entry cost (per token held).
 const TAKE_PROFIT_1_NUM = 106n; // +6%: bank half the position
 const TAKE_PROFIT_1_DEN = 100n;
@@ -73,6 +75,10 @@ interface MintTrack {
   peakVq: bigint;
   peakVt: bigint;
   halfSold: boolean;
+  // True once the position is worth less than its own exit fee: the curve
+  // can no longer pay enough to cover the tx fee, so no sell is ever sent
+  // for this coin again (the end flatten writes it off for free instead).
+  dust: boolean;
 }
 
 /** Compare a/b >= c/d without floats: a*d >= c*b. All values non-negative. */
@@ -120,6 +126,7 @@ export function createStrategy(): Strategy {
           peakVq: 0n,
           peakVt: 1n,
           halfSold: false,
+          dust: false,
         });
       } else if (e.event === 'TradeEvent') {
         const t = tracks.get(e.mint);
@@ -158,6 +165,17 @@ export function createStrategy(): Strategy {
     return tokens < maxTokens ? tokens : maxTokens;
   }
 
+  /** Lamports a sell of `tokens` would return after the curve fees
+   * (95 bps protocol + 30 bps creator, the uniform schedule on this
+   * replay). Used to decide whether a sell is worth its own tx fee. */
+  function sellProceeds(tokens: bigint, vq: bigint, vt: bigint): bigint {
+    if (tokens <= 0n || vt <= 0n) return 0n;
+    const q = (tokens * vq) / (vt + tokens);
+    if (q <= 0n) return 0n;
+    const fee = (q * 95n + 9999n) / 10_000n + (q * 30n + 9999n) / 10_000n;
+    return q - fee;
+  }
+
   function onBatch(state: BotState, batch: Batch): OrderInput[] {
     foldEvents(batch);
     const orders: OrderInput[] = [];
@@ -171,6 +189,7 @@ export function createStrategy(): Strategy {
       const t = track(mint);
       const curve = state.curves.get(mint);
       if (t === undefined || curve === undefined || curve.complete) continue;
+      if (t.dust) continue;
       if (pos.token_amount <= 0n || pos.cost_lamports <= 0n) continue;
       // Mark price from the latest known reserves (quote over tokens).
       const vq = curve.virtual_quote_reserves;
@@ -187,27 +206,38 @@ export function createStrategy(): Strategy {
       // How much of the position the curve can actually pay for right now.
       const sellable = sellableTokens(tokens, vq, vt, curve.real_quote_reserves);
       if (sellable <= 0n) continue;
-      // Bank half on a small bounce.
+      // Which sell, if any, fires this batch: bank half on a small bounce,
+      // else sell the rest on a big bounce, a stop, a trail, or staleness.
+      let amount: bigint | null = null;
       if (!t.halfSold && gteRatio(vq, vt, cost * TAKE_PROFIT_1_NUM, tokens * TAKE_PROFIT_1_DEN)) {
         t.halfSold = true;
         const half = tokens / 2n;
-        const amount = half < sellable ? half : sellable;
-        if (amount > 0n) {
-          orders.push({ side: 'sell', mint, token_amount: amount, max_slippage_bps: MAX_SLIPPAGE_BPS });
-          pendingSells.add(mint);
-        }
+        amount = half < sellable ? half : sellable;
+      } else {
+        const holdSlots = t.entrySlot === null ? 0 : batch.slot - t.entrySlot;
+        const takeProfit2 =
+          t.halfSold && gteRatio(vq, vt, cost * TAKE_PROFIT_2_NUM, tokens * TAKE_PROFIT_2_DEN);
+        const stopLoss = lteRatio(vq, vt, cost * STOP_LOSS_NUM, tokens * STOP_LOSS_DEN);
+        const trailed = lteRatio(vq, vt, t.peakVq * TRAIL_NUM, t.peakVt * TRAIL_DEN);
+        const stale = holdSlots >= MAX_HOLD_SLOTS;
+        if (takeProfit2 || stopLoss || trailed || stale) amount = sellable;
+      }
+      if (amount === null || amount <= 0n) continue;
+      // A sell is worth sending when it either pays for its own 105,000-
+      // lamport tx fee, or drains the whole remaining position and so frees
+      // one of the five slots for a new coin. Anything else is dust: a
+      // partial tranche that returns less than its fee, or a sell whose
+      // proceeds are zero (the harness would reject it), would be re-sent
+      // every batch as the curve's reserve drains toward zero, so the
+      // position is never sold again (the end flatten writes it off).
+      const drainsPosition = amount === tokens;
+      const proceeds = sellProceeds(amount, vq, vt);
+      if (proceeds <= 0n || (!drainsPosition && proceeds <= TX_FEE_LAMPORTS)) {
+        t.dust = true;
         continue;
       }
-      const holdSlots = t.entrySlot === null ? 0 : batch.slot - t.entrySlot;
-      const takeProfit2 =
-        t.halfSold && gteRatio(vq, vt, cost * TAKE_PROFIT_2_NUM, tokens * TAKE_PROFIT_2_DEN);
-      const stopLoss = lteRatio(vq, vt, cost * STOP_LOSS_NUM, tokens * STOP_LOSS_DEN);
-      const trailed = lteRatio(vq, vt, t.peakVq * TRAIL_NUM, t.peakVt * TRAIL_DEN);
-      const stale = holdSlots >= MAX_HOLD_SLOTS;
-      if (takeProfit2 || stopLoss || trailed || stale) {
-        orders.push({ side: 'sell', mint, token_amount: sellable, max_slippage_bps: MAX_SLIPPAGE_BPS });
-        pendingSells.add(mint);
-      }
+      orders.push({ side: 'sell', mint, token_amount: amount, max_slippage_bps: MAX_SLIPPAGE_BPS });
+      pendingSells.add(mint);
     }
 
     // --- entries -------------------------------------------------------------
