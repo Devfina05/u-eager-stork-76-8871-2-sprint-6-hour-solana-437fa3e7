@@ -11,8 +11,13 @@
 // slots after creation, never chases a coin that already ran more than 10%
 // above its create price, and then waits patiently: it banks half the position
 // on a small bounce (+6%), lets the rest ride a wide trailing stop (-30% from
-// its peak) for up to ~32 minutes, and otherwise sells. Small size keeps the
-// drawdown low; many coins keep the 20-coin guardrail in reach.
+// its peak) for up to ~32 minutes, and otherwise sells. A sell is sized to
+// fit what the coin's real SOL reserve can actually pay, and no second sell
+// for the same coin goes out while one is still in flight: a dead coin's
+// reserve can sit at zero for the rest of the replay, and a sell its reserve
+// cannot pay would otherwise be re-sent every batch forever while the
+// position blocks one of the five slots. Small size keeps the drawdown low;
+// many coins keep the 20-coin guardrail in reach.
 //
 // Every comparison is exact bigint rational arithmetic (cross-multiplied), so
 // the bot is deterministic: no clock, no randomness, no environment reads.
@@ -88,6 +93,14 @@ export function createStrategy(): Strategy {
   // First-seen order: iteration order is deterministic.
   const tracks = new Map<string, MintTrack>();
 
+  // Mints with a sell order sent and not yet resolved. A sell whose fill has
+  // not come back must not be sent again: while it is in flight the position
+  // still shows in the account, so re-sending would stack duplicate sells
+  // for the same tokens, and a sell a dead coin cannot pay (its real SOL
+  // reserve is below the quote the tokens would fetch) would be re-sent
+  // every batch forever while the position blocks one of the five slots.
+  const pendingSells = new Set<string>();
+
   function track(mint: string): MintTrack | undefined {
     return tracks.get(mint);
   }
@@ -118,13 +131,31 @@ export function createStrategy(): Strategy {
         if (t !== undefined) t.complete = true;
       }
     }
-    // Filled buys count toward the per-coin target; filled sells need no note.
+    // Filled buys count toward the per-coin target; a resolved sell (filled,
+    // rejected or failed) clears the mint from the pending-sell set so the
+    // next batch may try again.
     for (const f of batch.fills) {
       if (f.side === 'buy' && f.status === 'filled') {
         const t = tracks.get(f.mint);
         if (t !== undefined) t.spent += BigInt(f.quote_lamports);
       }
+      if (f.side === 'sell') pendingSells.delete(f.mint);
     }
+  }
+
+  /** Tokens to sell so the quote they fetch stays within a share of the
+   * curve's real SOL reserve: a sell whose quote would exceed the real
+   * reserve is rejected, so a dying coin is exited in tranches that fit
+   * what the curve can actually pay. Returns 0 when nothing can be sold. */
+  function sellableTokens(tokens: bigint, vq: bigint, vt: bigint, rq: bigint): bigint {
+    if (tokens <= 0n || vt <= 0n || rq <= 0n) return 0n;
+    // Cap the quote at 95% of the real reserve: q = t*vq/(vt+t) <= Q gives
+    // t <= Q*vt/(vq-Q).
+    const q = (rq * 95n) / 100n;
+    if (q <= 0n || vq <= q) return 0n;
+    const maxTokens = (q * vt) / (vq - q);
+    if (maxTokens <= 0n) return 0n;
+    return tokens < maxTokens ? tokens : maxTokens;
   }
 
   function onBatch(state: BotState, batch: Batch): OrderInput[] {
@@ -136,6 +167,7 @@ export function createStrategy(): Strategy {
     // hello: every batch first looks at the positions it already holds.
     for (const [mint, pos] of state.positions) {
       if (orders.length >= maxOrders) break;
+      if (pendingSells.has(mint)) continue;
       const t = track(mint);
       const curve = state.curves.get(mint);
       if (t === undefined || curve === undefined || curve.complete) continue;
@@ -152,12 +184,17 @@ export function createStrategy(): Strategy {
       // Average entry cost, lamports per token still held.
       const cost = pos.cost_lamports;
       const tokens = pos.token_amount;
+      // How much of the position the curve can actually pay for right now.
+      const sellable = sellableTokens(tokens, vq, vt, curve.real_quote_reserves);
+      if (sellable <= 0n) continue;
       // Bank half on a small bounce.
       if (!t.halfSold && gteRatio(vq, vt, cost * TAKE_PROFIT_1_NUM, tokens * TAKE_PROFIT_1_DEN)) {
         t.halfSold = true;
         const half = tokens / 2n;
-        if (half > 0n) {
-          orders.push({ side: 'sell', mint, token_amount: half, max_slippage_bps: MAX_SLIPPAGE_BPS });
+        const amount = half < sellable ? half : sellable;
+        if (amount > 0n) {
+          orders.push({ side: 'sell', mint, token_amount: amount, max_slippage_bps: MAX_SLIPPAGE_BPS });
+          pendingSells.add(mint);
         }
         continue;
       }
@@ -168,7 +205,8 @@ export function createStrategy(): Strategy {
       const trailed = lteRatio(vq, vt, t.peakVq * TRAIL_NUM, t.peakVt * TRAIL_DEN);
       const stale = holdSlots >= MAX_HOLD_SLOTS;
       if (takeProfit2 || stopLoss || trailed || stale) {
-        orders.push({ side: 'sell', mint, token_amount: tokens, max_slippage_bps: MAX_SLIPPAGE_BPS });
+        orders.push({ side: 'sell', mint, token_amount: sellable, max_slippage_bps: MAX_SLIPPAGE_BPS });
+        pendingSells.add(mint);
       }
     }
 
