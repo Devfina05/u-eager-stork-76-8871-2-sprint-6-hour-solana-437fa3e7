@@ -9,7 +9,10 @@
 // buys the 1%-of-real-reserve cap allows while the coin is still young, so
 // this bot accumulates a small position (0.02 SOL at most) in the first ~100
 // slots after creation, never chases a coin that already ran more than 10%
-// above its create price, and then waits patiently: it banks half the position
+// above its create price, and only touches a coin once five buys have shown
+// up: in the dev replay, coins with 5+ early buys reach a 2x peak about half
+// the time, while coins without that flow almost never run. It then waits
+// patiently: it banks half the position
 // on a small bounce (+6%), lets the rest ride a wide trailing stop (-30% from
 // its peak) for up to ~32 minutes, and otherwise sells. A sell is sized to
 // fit what the coin's real SOL reserve can actually pay, and no second sell
